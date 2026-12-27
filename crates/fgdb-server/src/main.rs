@@ -35,7 +35,8 @@ fgdbd: the FrankenGraphDB server (FGP, HTTP/1.1, HTTP/2, WebSocket, and Bolt wit
 USAGE:
   fgdbd serve --listen <addr:port> [--http-listen <addr:port> [--http-allow-host <host>]...]
       [--http2-listen <addr:port> [--http2-allow-host <host>]...]
-      [--bolt-listen <addr:port>] [--websocket-listen <addr:port>]
+      [--bolt-listen <addr:port>] [--bolt-allow-origin <origin>]...
+      [--websocket-listen <addr:port>]
       [--websocket-allow-host <host>]... [--websocket-allow-origin <origin>]...
       [--tls-cert-file <path> --tls-key-file <path>] DATABASE...
       DATABASE := --database <name>=<path> --key-file <path> --issuer-key-file <path>
@@ -313,7 +314,9 @@ ReadWrite rights to open a writer; read-only grants and mode:r keep a read
 session. PULL/DISCARD return provisional statement results; only COMMIT
 publishes the explicit transaction. ROLLBACK, RESET and disconnect discard
 uncommitted effects. Durable transaction reattachment remains unsupported.
-The database is the driver's database argument, or the only one served.
+The database is the driver's database argument, or the only one authorized.
+--bolt-allow-origin also permits browser Bolt upgrades at / on a loopback
+Bolt listener. Repeat for additional exact HTTP(S) origins.
 
 token prints the token as hex on stdout. Scopes default to every label,
 relation and property; any --allow-* flag restricts that kind to the listed
@@ -703,6 +706,7 @@ struct ServeOptions {
     websocket_hosts: Vec<String>,
     websocket_origins: Vec<String>,
     bolt_listen: Option<String>,
+    bolt_websocket: Option<WebSocketConfig>,
     tls_cert_file: Option<PathBuf>,
     tls_key_file: Option<PathBuf>,
     max_connections: Option<usize>,
@@ -778,6 +782,7 @@ impl ServeOptions {
         let mut websocket_hosts = Vec::new();
         let mut websocket_origins = Vec::new();
         let mut bolt_listen = None;
+        let mut bolt_origins = Vec::new();
         let mut tls_cert_file = None;
         let mut tls_key_file = None;
         let mut max_connections = None;
@@ -805,6 +810,9 @@ impl ServeOptions {
                 }
                 "--websocket-allow-origin" => {
                     websocket_origins.push(value(args, &mut at, flag)?.to_owned());
+                }
+                "--bolt-allow-origin" => {
+                    bolt_origins.push(value(args, &mut at, flag)?.to_owned());
                 }
                 "--bolt-listen" if bolt_listen.is_none() => {
                     bolt_listen = Some(value(args, &mut at, flag)?.to_owned());
@@ -1056,6 +1064,25 @@ impl ServeOptions {
             };
             Http2Config::new(hosts).map_err(Failure::usage)?;
         }
+        let bolt_websocket = if bolt_origins.is_empty() {
+            None
+        } else {
+            let addr = bolt_listen
+                .as_deref()
+                .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+                .filter(|addr| addr.ip().is_loopback())
+                .ok_or_else(|| {
+                    Failure::usage("--bolt-allow-origin requires a loopback --bolt-listen")
+                })?;
+            let host = match addr.ip() {
+                std::net::IpAddr::V4(ip) => ip.to_string(),
+                std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+            };
+            Some(
+                WebSocketConfig::new(vec!["localhost".into(), host], bolt_origins)
+                    .map_err(Failure::usage)?,
+            )
+        };
         if websocket_listen.is_none()
             && (!websocket_hosts.is_empty() || !websocket_origins.is_empty())
         {
@@ -1168,6 +1195,7 @@ impl ServeOptions {
             websocket_hosts,
             websocket_origins,
             bolt_listen,
+            bolt_websocket,
             tls_cert_file,
             tls_key_file,
             max_connections,
@@ -1302,6 +1330,9 @@ async fn serve(cx: &Cx, options: ServeOptions) -> Result<(), Failure> {
         }
     }
     let mut server = Server::new(cx, limits).map_err(Failure::usage)?;
+    if let Some(config) = options.bolt_websocket.clone() {
+        server.enable_bolt_websocket(config);
+    }
     let tls_enabled = options.tls_cert_file.is_some();
     if let (Some(cert), Some(key)) = (&options.tls_cert_file, &options.tls_key_file) {
         let config = fgdb_server::TlsConfig::from_pem_files(cx, cert, key)
@@ -2982,7 +3013,8 @@ mod tests {
         assert!(parse(&[flag, memory, "67108864", fixed]).is_err());
         assert!(parse(&[flag, fixed, scratch, "scratch"]).is_err());
         assert!(parse(&[flag, flag, memory, "67108864", fixed, scratch, "scratch"]).is_err());
-        let implicit = parse(&[memory, "67108864", fixed, scratch, "scratch"]).unwrap();
+        let implicit = parse(&[memory, "67108864", fixed, scratch, "scratch"])
+            .unwrap_or_else(|error| panic!("{}", error.message));
         assert_eq!(
             implicit.databases[0]
                 .buffered_read_config()
@@ -3009,7 +3041,7 @@ mod tests {
             scratch,
             "second-scratch",
         ])
-        .unwrap();
+        .unwrap_or_else(|error| panic!("{}", error.message));
         assert_eq!(
             explicit.databases[0]
                 .buffered_read_config()
@@ -3656,6 +3688,36 @@ mod tests {
         let defaults = parse(&["--websocket-listen", "127.0.0.1:8789"])
             .unwrap_or_else(|error| panic!("{}", error.message));
         assert!(defaults.websocket_origins.is_empty());
+        assert!(defaults.bolt_websocket.is_none());
+        let origin = "http://localhost:44222";
+        assert!(parse(&["--bolt-allow-origin", origin]).is_err());
+        assert!(
+            parse(&[
+                "--bolt-listen",
+                "0.0.0.0:7687",
+                "--bolt-allow-origin",
+                origin
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--bolt-listen",
+                "127.0.0.1:7687",
+                "--bolt-allow-origin",
+                "*"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--bolt-listen",
+                "127.0.0.1:7687",
+                "--bolt-allow-origin",
+                origin
+            ])
+            .is_ok()
+        );
         assert!(parse(&["--websocket-allow-origin", "https://console.example"]).is_err());
         assert!(
             parse(&[

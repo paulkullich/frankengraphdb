@@ -822,6 +822,29 @@ d = GraphDatabase.driver("bolt://127.0.0.1:7688", auth=bearer_auth(open("token")
 print(d.execute_query("MATCH (p:Person) RETURN p LIMIT 3").records)'
 ```
 
+**Neo4j Desktop 2 Query on the same machine.** Add both flags to
+`fgdbd serve` before the database arguments. Replace the example origin
+with the exact HTTP origin of your local Desktop Query window, including
+its port. A different origin requires its own `--bolt-allow-origin`.
+
+```sh
+--bolt-listen 127.0.0.1:7688 --bolt-allow-origin http://localhost:44222
+```
+
+In **Instances → Remote connections**, add `bolt://127.0.0.1:7688`.
+Use basic authentication, a username such as `neo4j`, and the hex
+capability from `fgdbd token --rights read` for the intended database as
+the password. Replace the password when the capability expires. Open
+**Query**, select the database and run
+`MATCH (a)-[r]->(b) RETURN a, r, b LIMIT 25` to see the graph.
+
+Desktop looks up the compatibility component by the key `Neo4j Kernel`.
+The server reports its own package version and FrankenGraphDB edition.
+Desktop can warn about an unsupported version. Query supports graph
+views and a subset of discovery requests. Neo4j administration and
+index inspection are outside this subset. Bloom in Desktop 2.4.1
+completes the health check but requires Neo4j Enterprise Edition.
+
 **Consistent multi-query reads.** `remote query-batch --statements-file reads.json` accepts a JSON array of 1–32 objects. Each has a nonempty `statement` string and an optional `parameters` object using the same typed strings as `--param`:
 
 ```json

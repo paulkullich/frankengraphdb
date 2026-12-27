@@ -356,30 +356,138 @@ fn collect_graph_output(
             // read from the authorized native source before any rows escape.
             cells.push(encoder.cell(cell, 2, &mut reserved)?);
         }
-        let before = retained;
-        output_slots::<Value>(&mut retained, cells.capacity())?;
-        for cell in &cells {
-            retained_value(cell, 2, &mut retained, work)?;
-        }
-        // Owned slots/payloads bound this row's encoding size, including the
-        // record and list headers. Reserve codec work before its allocation.
-        let bound = retained - before + 7;
-        output_work(work, bound.div_ceil(64) as u64)?;
-        let row = Value::List(cells);
-        let mut encoded = Vec::new();
-        fgdb_bolt::packstream::encode(&row, &mut encoded);
-        if encoded
-            .len()
-            .checked_add(2)
-            .is_none_or(|bytes| bytes > max_frame_len)
-        {
-            return Err(output_budget());
-        }
-        let Value::List(cells) = row else {
-            unreachable!("constructed list")
-        };
-        output.push_back(cells);
+        output.push_back(admit_record(cells, &mut retained, max_frame_len, work)?);
     }
+    Ok((output, retained))
+}
+
+fn admit_record(
+    cells: Vec<Value>,
+    total: &mut usize,
+    max_frame_len: usize,
+    work: &mut dyn FnMut(u64) -> Result<(), Refusal>,
+) -> Result<Vec<Value>, Refusal> {
+    let mut retained = *total;
+    let before = retained;
+    output_slots::<Value>(&mut retained, cells.capacity())?;
+    for cell in &cells {
+        retained_value(cell, 2, &mut retained, work)?;
+    }
+    // Owned slots/payloads bound this row's encoding size, including the
+    // record and list headers. Reserve codec work before its allocation.
+    let bound = retained - before + 7;
+    output_work(work, bound.div_ceil(64) as u64)?;
+    let row = Value::List(cells);
+    let mut encoded = Vec::new();
+    fgdb_bolt::packstream::encode(&row, &mut encoded);
+    if encoded
+        .len()
+        .checked_add(2)
+        .is_none_or(|bytes| bytes > max_frame_len)
+    {
+        return Err(output_budget());
+    }
+    let Value::List(cells) = row else {
+        unreachable!("constructed list")
+    };
+    *total = retained;
+    Ok(cells)
+}
+
+// Desktop's schema graph contains virtual label nodes, never copies of data
+// nodes. Use only names and directed triples returned by the authorized
+// query. Charge each expansion of a multi-label endpoint before allocation.
+pub(super) fn schema_graph(
+    rows: Vec<Vec<WireValue>>,
+    max_frame_len: usize,
+    charge: &mut dyn FnMut(u64) -> Result<(), QueryError>,
+) -> Result<(VecDeque<Vec<Value>>, usize), Refusal> {
+    let work = &mut |units| charge(units).map_err(query_refusal);
+    let invalid = || Refusal::new(ErrorCode::Statement, "unexpected schema result");
+    let [row] = rows.as_slice() else {
+        return Err(invalid());
+    };
+    let [WireValue::List(names), WireValue::List(triples)] = row.as_slice() else {
+        return Err(invalid());
+    };
+    let mut reserved = 0;
+    let mut ids = BTreeMap::new();
+    let mut nodes = vec![];
+    let mut edges = vec![];
+    let mut seen = std::collections::BTreeSet::new();
+    for name in names {
+        let WireValue::Text(label) = name else {
+            return Err(invalid());
+        };
+        output_bytes(&mut reserved, 1024 + 2 * label.len())?;
+        work(16 + label.len().div_ceil(32) as u64)?;
+        let id = -(nodes.len() as i64) - 1;
+        ids.insert(label, id);
+        nodes.push(structure::node(
+            id,
+            vec![label.clone()],
+            vec![
+                ("name".into(), Value::string(label.clone())),
+                ("indexes".into(), Value::List(vec![])),
+                ("constraints".into(), Value::List(vec![])),
+            ],
+            id.to_string(),
+        ));
+    }
+    for triple in triples {
+        work(1)?;
+        let WireValue::List(parts) = triple else {
+            return Err(invalid());
+        };
+        if matches!(parts.as_slice(), [_, WireValue::Null, _]) {
+            continue;
+        }
+        let [
+            WireValue::List(from),
+            WireValue::Text(kind),
+            WireValue::List(to),
+        ] = parts.as_slice()
+        else {
+            return Err(invalid());
+        };
+        for a in from {
+            work(1)?;
+            let WireValue::Text(a) = a else {
+                return Err(invalid());
+            };
+            let start = *ids.get(a).ok_or_else(invalid)?;
+            for b in to {
+                work(16 + kind.len().div_ceil(64) as u64)?;
+                let WireValue::Text(b) = b else {
+                    return Err(invalid());
+                };
+                let end = *ids.get(b).ok_or_else(invalid)?;
+                if seen.contains(&(start, kind, end)) {
+                    continue;
+                }
+                output_bytes(&mut reserved, 1024 + kind.len())?;
+                seen.insert((start, kind, end));
+                let id = -(edges.len() as i64) - 1;
+                edges.push(structure::relationship(
+                    id,
+                    start,
+                    end,
+                    kind.clone(),
+                    vec![],
+                    [id.to_string(), start.to_string(), end.to_string()],
+                ));
+            }
+        }
+    }
+    let mut output = VecDeque::with_capacity(1);
+    let mut retained = 0;
+    output_slots::<Vec<Value>>(&mut retained, output.capacity())?;
+    output.push_back(admit_record(
+        vec![Value::List(nodes), Value::List(edges)],
+        &mut retained,
+        max_frame_len,
+        work,
+    )?);
     Ok((output, retained))
 }
 

@@ -99,8 +99,8 @@ async fn served(cx: &Cx, name: &str) -> Server {
 }
 
 /// Test client uses the production PackStream codec and actual socket framing.
-struct Bolt {
-    stream: TcpStream,
+struct Bolt<T = TcpStream> {
+    stream: T,
     dechunker: Dechunker,
 }
 
@@ -110,7 +110,12 @@ impl Bolt {
     }
 
     async fn connect_version(address: SocketAddr, proposal: [u8; 4]) -> (Self, [u8; 4]) {
-        let mut stream = TcpStream::connect(address).await.unwrap();
+        Self::negotiate(TcpStream::connect(address).await.unwrap(), proposal).await
+    }
+}
+
+impl<T: fgdb_protocol::transport::DuplexIo> Bolt<T> {
+    async fn negotiate(mut stream: T, proposal: [u8; 4]) -> (Self, [u8; 4]) {
         let mut hello = MAGIC.to_vec();
         hello.extend_from_slice(&proposal);
         hello.extend_from_slice(&[0; 12]);
@@ -729,6 +734,254 @@ async fn login(address: SocketAddr, grant: &Grant) -> Bolt {
 }
 
 #[test]
+fn desktop_websocket_and_tcp_share_the_graph_and_authorization() {
+    run(async |cx| {
+        let mut server = served(cx, "desktop").await;
+        let origin = "http://localhost:44222";
+        server.enable_bolt_websocket(
+            fgdb_server::WebSocketConfig::new(vec!["127.0.0.1".into()], vec![origin.into()])
+                .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let shutdown = server.shutdown();
+        let serving = cx
+            .spawn(move |child| async move {
+                Arc::new(server).serve_bolt(&child, listener).await.unwrap();
+            })
+            .unwrap();
+        let mut writer = login(address, &grant(Rights::ReadWrite)).await;
+        writer
+            .expect(
+                0x10,
+                request(
+                    "CREATE (:Person {name:'Ann'})-[:KNOWS]->(:Person {name:'Bob'})",
+                    vec![],
+                    vec![],
+                ),
+                SUCCESS,
+            )
+            .await;
+        writer.pull_all().await;
+        drop(writer);
+
+        let mut raw = TcpStream::connect(address).await.unwrap();
+        let header = format!(
+            "GET / HTTP/1.1\r\nHost: {address}\r\nOrigin: {origin}\r\n\
+            Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+            Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        raw.write_all(header.as_bytes()).await.unwrap();
+        let mut reply = Vec::new();
+        while !reply.ends_with(b"\r\n\r\n") {
+            assert!(reply.len() < 4096);
+            let mut byte = [0];
+            raw.read_exact(&mut byte).await.unwrap();
+            reply.push(byte[0]);
+        }
+        assert!(reply.starts_with(b"HTTP/1.1 101 "));
+        let ws = fgdb_protocol::websocket::WebSocketIo::client(cx, raw, 4096, vec![]).unwrap();
+        let (mut client, version) = Bolt::negotiate(ws, [0, 0, 1, 5]).await;
+        assert_eq!(version, [0, 0, 1, 5]);
+        client
+            .expect(
+                0x01,
+                vec![Value::Map(vec![(
+                    "user_agent".into(),
+                    Value::string("desktop-test/1"),
+                )])],
+                SUCCESS,
+            )
+            .await;
+        let hex: String = token(&grant(Rights::Read))
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        client
+            .expect(
+                0x6a,
+                vec![Value::Map(vec![
+                    ("scheme".into(), Value::string("basic")),
+                    ("principal".into(), Value::string("neo4j")),
+                    ("credentials".into(), Value::string(hex)),
+                ])],
+                SUCCESS,
+            )
+            .await;
+        let system = vec![("db".into(), Value::string("system"))];
+        client
+            .expect(
+                0x10,
+                request("CALL db.ping()", vec![], system.clone()),
+                SUCCESS,
+            )
+            .await;
+        assert_eq!(client.pull_all().await.0, vec![vec![Value::Bool(true)]]);
+        client
+            .expect(0x11, vec![Value::Map(system.clone())], SUCCESS)
+            .await;
+        let metadata = client
+            .expect(
+                0x10,
+                request("SHOW DATABASES YIELD *", vec![], vec![]),
+                SUCCESS,
+            )
+            .await;
+        let databases = client.pull_all().await.0;
+        assert_eq!(databases.len(), 1);
+        assert_eq!(databases[0][0], Value::string("social"));
+        let Some(Value::List(fields)) = get(&metadata, "fields") else {
+            panic!("expected SHOW DATABASES field names");
+        };
+        let field = |name: &str| {
+            let index = fields
+                .iter()
+                .position(|v| v.as_str() == Some(name))
+                .unwrap();
+            &databases[0][index]
+        };
+        assert_eq!(field("access"), &Value::string("read-only"));
+        assert_eq!(field("address"), &Value::Null);
+        assert_eq!(field("role"), &Value::Null);
+        client
+            .expect(
+                0x10,
+                request(
+                    "CALL dbms.components() YIELD versions, edition, name",
+                    vec![],
+                    vec![],
+                ),
+                SUCCESS,
+            )
+            .await;
+        assert_eq!(
+            client.pull_all().await.0,
+            vec![vec![
+                Value::List(vec![Value::string(env!("CARGO_PKG_VERSION"))]),
+                Value::string("FrankenGraphDB"),
+                Value::string("Neo4j Kernel")
+            ]]
+        );
+        for query in ["SHOW CURRENT USER", "CALL dbms.info()"] {
+            client
+                .expect(0x10, request(query, vec![], vec![]), SUCCESS)
+                .await;
+            assert_eq!(client.pull_all().await.0.len(), 1);
+        }
+        client.expect(0x12, vec![], SUCCESS).await;
+        client
+            .expect(0x10, request("MATCH (n) RETURN n", vec![], system), FAILURE)
+            .await;
+        client.expect(0x0f, vec![], SUCCESS).await;
+        let timed_read = vec![
+            ("mode".into(), Value::string("r")),
+            ("tx_timeout".into(), Value::Int(30_000)),
+        ];
+        client
+            .expect(0x11, vec![Value::Map(timed_read)], SUCCESS)
+            .await;
+        let counts = "MATCH (n) RETURN count(n) AS result\nUNION ALL\nMATCH ()-[r]->() RETURN count(r) AS result";
+        client
+            .expect(0x10, request(counts, vec![], vec![]), SUCCESS)
+            .await;
+        assert_eq!(
+            client.pull_all().await.0,
+            vec![vec![Value::Int(2)], vec![Value::Int(1)]]
+        );
+        client
+            .expect(0x10, request("SHOW INDEXES", vec![], vec![]), SUCCESS)
+            .await;
+        assert!(client.pull_all().await.0.is_empty());
+        let sidebar = "CALL db.labels() YIELD label RETURN COLLECT(label)[..$itemLimit] AS result
+            UNION ALL CALL db.relationshipTypes() YIELD relationshipType RETURN COLLECT(relationshipType)[..$itemLimit] AS result
+            UNION ALL CALL db.propertyKeys() YIELD propertyKey RETURN COLLECT(propertyKey)[..$itemLimit] AS result";
+        client
+            .expect(
+                0x10,
+                request(sidebar, vec![("itemLimit".into(), Value::Int(1))], vec![]),
+                SUCCESS,
+            )
+            .await;
+        let schema = client.pull_all().await.0;
+        assert_eq!(schema.len(), 3);
+        assert_eq!(schema[1], vec![Value::List(vec![Value::string("KNOWS")])]);
+        client
+            .expect(
+                0x10,
+                request(
+                    sidebar,
+                    vec![("itemLimit".into(), Value::Float(1.0))],
+                    vec![],
+                ),
+                SUCCESS,
+            )
+            .await;
+        assert_eq!(client.pull_all().await.0, schema);
+        client
+            .expect(
+                0x10,
+                request(
+                    "CALL db.schema.visualization() YIELD nodes, relationships",
+                    vec![],
+                    vec![],
+                ),
+                SUCCESS,
+            )
+            .await;
+        let graph = client.pull_all().await.0;
+        assert_eq!(graph.len(), 1);
+        let [Value::List(nodes), Value::List(edges)] = graph[0].as_slice() else {
+            panic!("expected two schema lists")
+        };
+        let [
+            Value::Struct {
+                tag: 0x4e,
+                fields: node,
+            },
+        ] = nodes.as_slice()
+        else {
+            panic!("one Person label")
+        };
+        assert_eq!(node[1], Value::List(vec![Value::string("Person")]));
+        let [
+            Value::Struct {
+                tag: 0x52,
+                fields: edge,
+            },
+        ] = edges.as_slice()
+        else {
+            panic!("one KNOWS relationship type")
+        };
+        assert_eq!(edge[1], node[0]);
+        assert_eq!(edge[2], node[0]);
+        assert_eq!(edge[3], Value::string("KNOWS"));
+        client.expect(0x12, vec![], SUCCESS).await;
+        client
+            .expect(
+                0x10,
+                request("MATCH (a)-[r:KNOWS]->(b) RETURN a,r,b", vec![], vec![]),
+                SUCCESS,
+            )
+            .await;
+        let rows = client.pull_all().await.0;
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(
+            rows[0].as_slice(),
+            [
+                Value::Struct { tag: 0x4e, .. },
+                Value::Struct { tag: 0x52, .. },
+                Value::Struct { tag: 0x4e, .. }
+            ]
+        ));
+        client
+            .expect(0x10, request("CREATE (:Person)", vec![], vec![]), FAILURE)
+            .await;
+        drop(client);
+        finish(cx, shutdown, vec![serving]).await;
+    });
+}
+
+#[test]
 fn manifest_only_client_can_pipeline_hello_after_selection() {
     run(async |cx| {
         let (_, address, shutdown, serving) = start_both(cx, "bolt-manifest").await;
@@ -748,7 +1001,12 @@ fn manifest_only_client_can_pipeline_hello_after_selection() {
             stream.write_all(&preamble).await.unwrap();
             let mut offer = [0u8; 26];
             stream.read_exact(&mut offer).await.unwrap();
-            assert_eq!(offer, [0, 0, 1, 0xff, 5, 0, 0, 4, 5, 0, 0, 3, 5, 0, 0, 2, 5, 0, 0, 1, 5, 0, 0, 0, 5, 0]);
+            assert_eq!(
+                offer,
+                [
+                    0, 0, 1, 0xff, 5, 0, 0, 4, 5, 0, 0, 3, 5, 0, 0, 2, 5, 0, 0, 1, 5, 0, 0, 0, 5, 0
+                ]
+            );
             if selected[2] > 4 || selected[4] != 0 {
                 stream.write_all(&selected).await.unwrap();
                 assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
@@ -779,12 +1037,19 @@ fn manifest_only_client_can_pipeline_hello_after_selection() {
             } else {
                 let mut hello = vec![("user_agent".into(), Value::string("fgdb-test/1"))];
                 if selected[2] >= 2 {
-                    hello.push(("notifications_minimum_severity".into(), Value::string("WARNING")));
+                    hello.push((
+                        "notifications_minimum_severity".into(),
+                        Value::string("WARNING"),
+                    ));
                 }
                 if selected[2] >= 3 {
-                    hello.push(("bolt_agent".into(), Value::Map(vec![
-                        ("product".into(), Value::string("fgdb-test-driver/1")),
-                    ])));
+                    hello.push((
+                        "bolt_agent".into(),
+                        Value::Map(vec![(
+                            "product".into(),
+                            Value::string("fgdb-test-driver/1"),
+                        )]),
+                    ));
                 }
                 append(0x01, Value::Map(hello));
                 append(0x6A, credentials);
@@ -811,7 +1076,10 @@ fn manifest_only_client_can_pipeline_hello_after_selection() {
             }
             if selected[2] == 4 {
                 assert_eq!(
-                    get(get(metadata, "hints").unwrap().as_map().unwrap(), "telemetry.enabled"),
+                    get(
+                        get(metadata, "hints").unwrap().as_map().unwrap(),
+                        "telemetry.enabled"
+                    ),
                     Some(&Value::Bool(false))
                 );
                 client.expect(0x54, vec![Value::Int(3)], SUCCESS).await;
@@ -819,10 +1087,19 @@ fn manifest_only_client_can_pipeline_hello_after_selection() {
                 client.expect(0x0F, vec![], SUCCESS).await;
             }
             let filter = if selected[2] >= 2 {
-                vec![("notifications_disabled_categories".into(), Value::List(vec![Value::string("HINT")]))]
-            } else { vec![] };
+                vec![(
+                    "notifications_disabled_categories".into(),
+                    Value::List(vec![Value::string("HINT")]),
+                )]
+            } else {
+                vec![]
+            };
             client
-                .expect(0x10, request("RETURN 1 AS n", vec![], filter.clone()), SUCCESS)
+                .expect(
+                    0x10,
+                    request("RETURN 1 AS n", vec![], filter.clone()),
+                    SUCCESS,
+                )
                 .await;
             assert_eq!(client.pull_all().await.0, vec![vec![Value::Int(1)]]);
             client.expect(0x11, vec![Value::Map(filter)], SUCCESS).await;

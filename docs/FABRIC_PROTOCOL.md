@@ -1849,6 +1849,36 @@ application output is admitted.
   Bolt 5.4 advertises `telemetry.enabled: false` and acknowledges valid
   TELEMETRY requests on an authenticated idle connection without recording them.
 
+  With an explicit `--bolt-allow-origin` on a loopback Bolt listener,
+  a browser can upgrade `GET /` using WebSocket binary frames. The host
+  and origin must match the configured values. No WebSocket subprotocol
+  is selected. The normal Bolt handshake, authentication, admission and
+  establishment deadline still apply. Native TCP retains its own semantics.
+
+  Only browser sessions can use the virtual `system` database, and only
+  when no real database of that name exists and exactly one database
+  admits the token. Desktop discovery translates a fixed set of metadata
+  queries into authorized native reads. Other statements on the virtual
+  database are refused. The principal shown as `capability` has no Neo4j
+  roles. An authorized `CALL db.ping()` returns one boolean success.
+  Desktop looks up the `Neo4j Kernel` component name. Its version and
+  edition identify the actual FrankenGraphDB build. Procedure, function
+  and client configuration listings are empty.
+  The schema sidebar's three-part query uses one native statement and
+  bounds each list by the supplied item limit. Its integral JavaScript
+  limit is accepted as a double. The sidebar can also request directed
+  totals and an empty Neo4j index listing. In browser read transactions
+  the Desktop schema visualization request returns virtual label nodes
+  and observed relationship types between visible labels at the pinned
+  snapshot. It does not return application properties or native indexes.
+
+  Browser BEGIN with explicit read mode accepts a nonnegative integer
+  `tx_timeout` (milliseconds). Zero sets no extra deadline. A positive
+  value bounds the whole read transaction, including waits between
+  frames. Expiry closes the connection and discards the read owner
+  at a cooperative boundary. Native TCP and writes retain their
+  existing option checks.
+
   BEGIN with `mode: "r"`, or with a Read-only capability, retains one native
   `AuthorizedReadTransaction`: a pinned snapshot and the original owning
   Warden read permit. Native preparation and execution, result-row admission

@@ -181,6 +181,13 @@ impl<'s> Connection<'s> {
         let TransactionSession::Read { owner, symbols, .. } = &mut transaction.session else {
             unreachable!("read owner selected");
         };
+        let visualize = self.browser
+            && text.trim() == "CALL db.schema.visualization() YIELD nodes, relationships";
+        let text = if visualize {
+            "CALL db.labels() YIELD label WITH collect(label) AS names OPTIONAL MATCH (a)-[r]->(b) RETURN names AS nodes, collect(DISTINCT [labels(a), type(r), labels(b)]) AS relationships"
+        } else {
+            text
+        };
         if owner.completed_statements() >= db.max_statements as u64 {
             return Err(Failure::from_refusal(Refusal::new(
                 ErrorCode::Budget,
@@ -205,13 +212,17 @@ impl<'s> Connection<'s> {
             |result, work, metadata| {
                 let (columns, rows) = crate::execute::graph_output_read(result, work, None)
                     .map_err(Failure::from_refusal)?;
-                let (rows, retained) = autocommit::collect_read(
-                    rows,
-                    max_frame_len,
-                    work,
-                    metadata,
-                    symbols.borrowed_reverse_catalog(),
-                )
+                let (rows, retained) = if visualize {
+                    autocommit::schema_graph(rows, max_frame_len, work)
+                } else {
+                    autocommit::collect_read(
+                        rows,
+                        max_frame_len,
+                        work,
+                        metadata,
+                        symbols.borrowed_reverse_catalog(),
+                    )
+                }
                 .map_err(Failure::from_refusal)?;
                 work(transaction.name.len().div_ceil(64) as u64 + 1)
                     .map_err(|error| Failure::from_refusal(query_refusal(error)))?;

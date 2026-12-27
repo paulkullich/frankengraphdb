@@ -2,7 +2,7 @@
 //! The byte sink only replaces transport. These tests are not cluster, signed
 //! RYW-token, power-loss, or public protocol-conformance evidence.
 
-use super::super::{Connection, Dechunker, Io, Request};
+use super::super::{Authentication, Connection, Dechunker, Io, Request, Version};
 use super::*;
 use crate::Server;
 use crate::recovery::tests::{WireIo, fail_after_marker, served, served_with_config, settled};
@@ -19,6 +19,7 @@ const INVALID: &str = "Neo.ClientError.Request.Invalid";
 fn connection(server: &Server, token: CapabilityToken) -> Connection<'_> {
     Connection {
         server,
+        browser: false,
         version: Version::V5_0,
         manifest: false,
         authentication: Authentication::Authorized(token),

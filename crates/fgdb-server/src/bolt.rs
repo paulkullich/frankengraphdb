@@ -69,11 +69,11 @@ use core::future::poll_fn;
 use core::pin::Pin;
 use core::task::Poll;
 use fgdb::{AuthorizedWriteTransaction, PreparedNativeRead, QueryError};
-use fgdb_bolt::metadata::{validate_hello, validate_notifications};
 use fgdb_bolt::message::{
     Dechunker, Handshake, MAGIC, ManifestSelection, Map, Request, Response, Version,
     decode_request_for, structure,
 };
+use fgdb_bolt::metadata::{validate_hello, validate_notifications};
 use fgdb_bolt::packstream::{Value, get};
 #[cfg(test)]
 use fgdb_gql::algebra::GraphValue;
@@ -416,6 +416,7 @@ impl TransactionSession<'_> {
 
 /// One explicit owner and its independently retained provisional results.
 struct Transaction<'s> {
+    discovery: bool,
     name: String,
     db: &'s Served,
     session: TransactionSession<'s>,
@@ -456,7 +457,45 @@ async fn run_inner(
         failed: false,
     };
     let mut preamble = [0; 20];
-    if io.read_exact(cx, &waiter, &mut preamble).await.is_err() || preamble[..4] != MAGIC {
+    if io
+        .read_exact(cx, &waiter, &mut preamble[..4])
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let browser = &preamble[..4] == b"GET ";
+    if browser {
+        let Some(config) = &server.bolt_websocket else {
+            return;
+        };
+        let Ok(stream) = crate::websocket::upgrade(
+            cx,
+            io.stream,
+            config,
+            server.limits.max_frame_len as usize,
+            crate::websocket::Carrier::Bolt,
+            b"GET ".to_vec(),
+        )
+        .await
+        else {
+            return;
+        };
+        io.stream = Box::new(stream);
+        if io
+            .read_exact(cx, &waiter, &mut preamble[..4])
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+    if preamble[..4] != MAGIC
+        || io
+            .read_exact(cx, &waiter, &mut preamble[4..])
+            .await
+            .is_err()
+    {
         return;
     }
     let proposals: [u8; 16] = preamble[4..20].try_into().expect("sixteen bytes");
@@ -478,6 +517,7 @@ async fn run_inner(
     };
     let mut connection = Connection {
         server,
+        browser,
         version,
         manifest: handshake == Handshake::ManifestV1,
         authentication: Authentication::AwaitingHello,
@@ -493,26 +533,95 @@ async fn run_inner(
     // this future. Retire the transport's allocation before Connection can
     // refund its cold output reservation on any exit or failed flush.
     let mut connection_io = io;
-    while let Ok(message) = connection_io.next_message(cx, &waiter).await {
-        let request = match decode_request_for(version, &message) {
+    let mut deadline = None;
+    while let Some(Ok(message)) =
+        before_deadline(cx, deadline, connection_io.next_message(cx, &waiter)).await
+    {
+        let mut request = match decode_request_for(version, &message) {
             Ok(request) => request,
             Err(error) => {
                 // An undecodable message leaves the stream state unknown.
                 connection_io.respond(&failure(Failure::invalid(error.to_string())));
-                let _ = connection_io
-                    .flush(cx, connection.output_authority(), None)
-                    .await;
+                let _ = before_deadline(
+                    cx,
+                    deadline,
+                    connection_io.flush(cx, connection.output_authority(), None),
+                )
+                .await;
                 return;
             }
         };
-        let close = connection.handle(cx, &mut connection_io, request).await;
-        if connection.flush(cx, &mut connection_io).await.is_err() || close {
+        if browser
+            && connection.transaction.is_none()
+            && let Request::Begin { extra } = &mut request
+            && let Some(ms) = browser_read_timeout(extra)
+        {
+            deadline =
+                (ms != 0).then(|| cx.now().saturating_add_nanos(ms.saturating_mul(1_000_000)));
+        }
+        let Some(close) = before_deadline(
+            cx,
+            deadline,
+            connection.handle(cx, &mut connection_io, request),
+        )
+        .await
+        else {
             return;
+        };
+        if !matches!(
+            before_deadline(cx, deadline, connection.flush(cx, &mut connection_io)).await,
+            Some(Ok(()))
+        ) || close
+        {
+            return;
+        }
+        if connection.transaction.is_none() {
+            deadline = None;
         }
         if connection.authentication.token().is_some() {
             establishment.complete();
         }
     }
+}
+
+// Consume only a well-formed read timeout enforced by the browser transport.
+// Leave all other options to causal::options, including invalid duplicates.
+fn browser_read_timeout(extra: &mut Map) -> Option<u64> {
+    if get(extra, "mode")?.as_str()? != "r"
+        || extra.iter().filter(|(k, _)| k == "tx_timeout").count() != 1
+    {
+        return None;
+    }
+    let Value::Int(ms) = get(extra, "tx_timeout")? else {
+        return None;
+    };
+    let ms = u64::try_from(*ms).ok()?;
+    extra.retain(|(key, _)| key != "tx_timeout");
+    Some(ms)
+}
+
+// One absolute deadline covers the entire read, including delayed PULLs.
+// On expiry disconnect and drop the read owner, even mid-frame.
+async fn before_deadline<T>(
+    cx: &Cx,
+    deadline: Option<asupersync::types::Time>,
+    operation: impl Future<Output = T>,
+) -> Option<T> {
+    let Some(limit) = deadline else {
+        return Some(operation.await);
+    };
+    let mut timer = asupersync::time::sleep_until(limit);
+    let mut operation = core::pin::pin!(operation);
+    poll_fn(|task| {
+        {
+            let _current = Cx::set_current(Some(cx.clone()));
+            if cx.now() >= limit || Pin::new(&mut timer).poll(task).is_ready() {
+                return Poll::Ready(None);
+            }
+        }
+        operation.as_mut().poll(task).map(Some)
+    })
+    .await
 }
 
 fn failure(failure: Failure) -> Response {
@@ -539,6 +648,7 @@ impl Authentication {
 
 struct Connection<'s> {
     server: &'s Server,
+    browser: bool,
     version: Version,
     manifest: bool,
     authentication: Authentication,
@@ -861,6 +971,20 @@ impl<'s> Connection<'s> {
         Ok((name, db))
     }
 
+    // The virtual system catalogue exposes metadata only for the unique
+    // database visible to this token. Never shadow a real system database.
+    fn statement_database(&self, extra: &Map) -> Result<(String, &'s Served, bool), Failure> {
+        let discovery = self.browser
+            && !self.server.databases.contains_key("system")
+            && get(extra, "db").and_then(Value::as_str) == Some("system");
+        let (name, db) = if discovery {
+            self.database(&Map::new())?
+        } else {
+            self.database(extra)?
+        };
+        Ok((name, db, discovery))
+    }
+
     async fn begin(&mut self, cx: &Cx, extra: &Map) -> Result<Map, Failure> {
         if self.transaction.is_some() || self.pending.is_some() {
             return Err(Failure::invalid(
@@ -868,7 +992,7 @@ impl<'s> Connection<'s> {
             ));
         }
         validate_notifications(self.version, extra).map_err(Failure::invalid)?;
-        let (name, db) = self.database(extra)?;
+        let (name, db, discovery) = self.statement_database(extra)?;
         self.output_database = Some(db);
         let token = self.authentication.token().expect("authenticated");
         let options = causal::options(extra, &name)?;
@@ -876,7 +1000,8 @@ impl<'s> Connection<'s> {
             .authority
             .verify_at(token, crate::TRUNK, crate::unix_millis())
             .map_err(|error| Failure::from_refusal(crate::execute::write_refusal(&error)))?;
-        let writable = options.mode == causal::AccessMode::Write
+        let writable = !discovery
+            && options.mode == causal::AccessMode::Write
             && matches!(
                 verified.predicates().rights(),
                 fgdb_warden::Rights::Write | fgdb_warden::Rights::ReadWrite
@@ -944,6 +1069,7 @@ impl<'s> Connection<'s> {
         };
         self.output_generation = Some(session.generation());
         self.transaction = Some(Transaction {
+            discovery,
             name,
             db,
             session,
@@ -1293,6 +1419,25 @@ impl<'s> Connection<'s> {
                 "RUN while a result is still streaming; PULL or DISCARD it first",
             ));
         }
+        let sidebar_parameters;
+        let (query, parameters) = if self.browser {
+            let statement = browser_statement(query);
+            // The JS driver passes the sidebar limit as a double. Do not
+            // coerce user parameters, fractional bounds or duplicate keys.
+            if statement == SIDEBAR_READ
+                && let [(key, Value::Float(limit))] = parameters.as_slice()
+                && key == "itemLimit"
+                && limit.fract() == 0.0
+                && (0.0..=f64::from(u32::MAX)).contains(limit)
+            {
+                sidebar_parameters = vec![(key.clone(), Value::Int(*limit as i64))];
+                (statement, &sidebar_parameters)
+            } else {
+                (statement, parameters)
+            }
+        } else {
+            (query, parameters)
+        };
         if let Some(transaction) = self.transaction.take() {
             // Own the entire transaction before every fallible preparation
             // step. A refused RUN cannot leave either owner or older cursors
@@ -1304,8 +1449,25 @@ impl<'s> Connection<'s> {
                 .check()
                 .map_err(|error| Failure::from_refusal(error.into()))?;
             validate_notifications(self.version, extra).map_err(Failure::invalid)?;
-            causal::in_transaction(extra, &transaction.name, transaction.seq)?;
+            let selected = if transaction.discovery {
+                "system"
+            } else {
+                &transaction.name
+            };
+            causal::in_transaction(extra, selected, transaction.seq)?;
             transaction.cursors.check_admission()?;
+            let discovery;
+            let (query, parameters) = if transaction.discovery {
+                discovery = system_query(
+                    query,
+                    &transaction.name,
+                    transaction.db,
+                    self.authentication.token().expect("authenticated"),
+                )?;
+                (discovery.0, &discovery.1)
+            } else {
+                (query, parameters)
+            };
             let (wire, arguments) = statement_parameters(transaction.db, parameters)?;
             if matches!(&transaction.session, TransactionSession::Write { .. }) {
                 return self
@@ -1330,8 +1492,20 @@ impl<'s> Connection<'s> {
         // Retain the legacy standalone schema response's lack of a bookmark.
         // Execution and authorization belong to the ordinary native CALL
         // path; this hint grants no authority.
-        let schema_metadata = schema_procedure(query).is_some();
-        let (name, db) = self.database(extra)?;
+        let (name, db, discovery) = self.statement_database(extra)?;
+        let system;
+        let (query, parameters) = if discovery {
+            system = system_query(
+                query,
+                &name,
+                db,
+                self.authentication.token().expect("authenticated"),
+            )?;
+            (system.0, &system.1)
+        } else {
+            (query, parameters)
+        };
+        let schema_metadata = discovery || schema_procedure(query).is_some();
         let (wire, arguments) = statement_parameters(db, parameters)?;
         // Select the fixed publication's native read and metadata owner
         // before the write-keyword hint, so a legal
@@ -1594,6 +1768,116 @@ fn read_only() -> Failure {
         "Neo.ClientError.Statement.AccessMode",
         "Bolt writes require write authority and a write-mode transaction or autocommit",
     )
+}
+
+const SIDEBAR_READ: &str = "CALL db.labels() YIELD label WITH COLLECT(label)[..$itemLimit] AS labels \
+         CALL db.relationshipTypes() YIELD relationshipType WITH labels, COLLECT(relationshipType)[..$itemLimit] AS types \
+         CALL db.propertyKeys() YIELD propertyKey WITH labels, types, COLLECT(propertyKey)[..$itemLimit] AS props \
+         UNWIND [labels, types, props] AS result RETURN result";
+
+/// Translate only Desktop's known discovery templates, retaining one
+/// authorized statement and snapshot per request.
+fn browser_statement(query: &str) -> &str {
+    const SIDEBAR: &str = "CALL db.labels() YIELD label RETURN COLLECT(label)[..$itemLimit] AS result \
+        UNION ALL CALL db.relationshipTypes() YIELD relationshipType RETURN COLLECT(relationshipType)[..$itemLimit] AS result \
+        UNION ALL CALL db.propertyKeys() YIELD propertyKey RETURN COLLECT(propertyKey)[..$itemLimit] AS result";
+    const COUNTS: &str =
+        "MATCH (n) RETURN count(n) AS result UNION ALL MATCH ()-[r]->() RETURN count(r) AS result";
+    if query.len() > 512 {
+        return query;
+    }
+    let matches = |template: &str| query.split_whitespace().eq(template.split_whitespace());
+    if matches(SIDEBAR) {
+        SIDEBAR_READ
+    } else if matches(COUNTS) {
+        "MATCH (n) WITH count(n) AS nodes OPTIONAL MATCH ()-[r]->() WITH nodes, count(r) AS edges UNWIND [nodes, edges] AS result RETURN result"
+    } else if matches("SHOW INDEXES") {
+        // No Neo4j-managed indexes exist in this adapter.
+        "RETURN null AS id, '' AS name, '' AS state, null AS populationPercent, '' AS type, '' AS entityType, [] AS labelsOrTypes, [] AS properties, '' AS indexProvider, null AS owningConstraint, null AS lastRead, null AS readCount LIMIT 0"
+    } else {
+        query
+    }
+}
+
+/// Desktop probes Neo4j's system database before opening Query. Translate
+/// only its known metadata statements into constant, metered native reads.
+/// Neither the caller's statement text nor its parameters enter the result.
+fn system_query(
+    query: &str,
+    name: &str,
+    db: &Served,
+    token: &CapabilityToken,
+) -> Result<(&'static str, Map), Failure> {
+    let refused = || Failure::invalid("unsupported system catalogue query");
+    if query.len() > 512 {
+        return Err(refused());
+    }
+    let normalized = query
+        .trim()
+        .trim_end_matches(';')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let database = || vec![("db".into(), Value::string(name))];
+    let version = || vec![("version".into(), Value::string(env!("CARGO_PKG_VERSION")))];
+    let result = match normalized.as_str() {
+        "call db.ping()" => ("RETURN true AS success", Map::new()),
+        // Desktop uses this exact component lookup key. Report the actual
+        // package version and engine edition, including to the Bloom client.
+        "call dbms.components()" => (
+            "RETURN 'Neo4j Kernel' AS name, [$version] AS versions, 'FrankenGraphDB' AS edition",
+            version(),
+        ),
+        "call dbms.components() yield versions, edition, name" => (
+            "RETURN [$version] AS versions, 'FrankenGraphDB' AS edition, 'Neo4j Kernel' AS name",
+            version(),
+        ),
+        "show databases"
+        | "show databases yield *"
+        | "show default database"
+        | "show home database" => {
+            let grant = db
+                .authority
+                .verify_at(token, crate::TRUNK, crate::unix_millis())
+                .map_err(|error| Failure::from_refusal(crate::execute::write_refusal(&error)))?;
+            let access = if db.db.fixed_buffered().is_none()
+                && grant.predicates().rights() == fgdb_warden::Rights::ReadWrite
+            {
+                "read-write"
+            } else {
+                "read-only"
+            };
+            let mut params = database();
+            params.push(("access".into(), Value::string(access)));
+            // Desktop requires both keys even on a standalone database
+            // with no advertised cluster address or replication role.
+            (
+                "RETURN $db AS name, 'standard' AS type, [] AS aliases, 'online' AS currentStatus, \
+             'online' AS requestedStatus, true AS default, true AS home, [] AS constituents, \
+             $access AS access, null AS address, null AS role",
+                params,
+            )
+        }
+        "show current user" => (
+            "RETURN 'capability' AS user, [] AS roles, false AS passwordChangeRequired, \
+             false AS suspended, $db AS home",
+            database(),
+        ),
+        "call dbms.info()" => (
+            "RETURN 'FrankenGraphDB' AS name, $db AS id, null AS creationDate",
+            database(),
+        ),
+        "call dbms.clientconfig() yield name, value" => {
+            ("RETURN '' AS name, '' AS value LIMIT 0", Map::new())
+        }
+        "show procedures yield *" | "show functions yield *" => (
+            "RETURN '' AS name, '' AS signature, '' AS description LIMIT 0",
+            Map::new(),
+        ),
+        _ => return Err(refused()),
+    };
+    Ok(result)
 }
 
 fn bookmark(database: &str, seq: CommitSeq) -> String {
@@ -2603,6 +2887,27 @@ mod tests {
         let runtime = RuntimeBuilder::new().build().unwrap();
         let cx = runtime.request_cx_with_budget(Budget::INFINITE);
         test(&cx);
+    }
+
+    #[test]
+    fn desktop_read_timeout_preserves_invalid_options_and_stops_expired_work() {
+        for (mode, timeout) in [
+            ("r", Value::Int(-1)),
+            ("w", Value::Int(1)),
+            ("r", Value::Float(1.0)),
+        ] {
+            let mut options = vec![
+                ("mode".into(), Value::string(mode)),
+                ("tx_timeout".into(), timeout),
+            ];
+            let before = options.clone();
+            assert_eq!(browser_read_timeout(&mut options), None);
+            assert_eq!(options, before);
+        }
+        with_cx(|cx| {
+            let expired = before_deadline(cx, Some(cx.now()), core::future::ready(42));
+            assert_eq!(poll(core::pin::pin!(expired)), Poll::Ready(None));
+        });
     }
 
     #[test]

@@ -3394,7 +3394,7 @@ fn check_correlated_unwind_rows_delivery(
     use fgdb_types::{CanonicalScalar, VId};
     use fgdb_warden::Scope;
 
-    let ((), report) = run_async_under_lab(0x79a0_c020, |root| async move {
+    let ((), report) = run_async_under_lab(0x79a0_c020, move |root| async move {
         let (server, token, _) = served(&root, database_name).await;
         let db = &server.databases["test"];
         let contexts = PurposeContexts::narrow_runtime_root(&root);

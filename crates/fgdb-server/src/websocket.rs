@@ -1,8 +1,8 @@
-//! Browser-compatible FGP over bounded WebSocket binary messages.
+//! FGP and opt-in Bolt over bounded WebSocket binary messages.
 //!
 //! HTTP upgrade is protocol establishment only: database selection and Warden
-//! authentication still belong to the ordinary FGP connection machine. One
-//! absolute establishment deadline covers the upgrade and the final READY flush.
+//! authentication still belong to the selected protocol. Its establishment
+//! deadline also covers the HTTP upgrade.
 
 use crate::{Server, connection, tls};
 use asupersync::Cx;
@@ -19,7 +19,7 @@ const SUBPROTOCOL: &str = "fgp.v1";
 const MAX_HEADERS: usize = 16 << 10;
 const MAX_HEADER_COUNT: usize = 128;
 
-/// Explicit network-origin policy for an FGP WebSocket listener.
+/// Explicit network-origin policy for a WebSocket listener.
 ///
 /// Hosts have no port (IPv6 literals include brackets). A request may add a
 /// valid numeric port to its Host. Origins are exact serialized HTTP(S) origins,
@@ -145,14 +145,24 @@ fn invalid_upgrade() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "WebSocket upgrade refused")
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Carrier {
+    Fgp,
+    Bolt,
+}
+
 /// The foundation owns RFC 6455 parsing and the accept-key transcript. Tighten
-/// its general HTTP parser to this endpoint's exact no-body HTTP/1.1 profile
+/// its general HTTP parser to each endpoint's exact no-body HTTP/1.1 profile
 /// before it can merge duplicates or ignore an invalid header line.
-fn response(head: &[u8], config: &WebSocketConfig) -> io::Result<Vec<u8>> {
+fn handshake(head: &[u8], config: &WebSocketConfig, carrier: Carrier) -> io::Result<Vec<u8>> {
     let text = core::str::from_utf8(head).map_err(|_| invalid_upgrade())?;
     let text = text.strip_suffix("\r\n\r\n").ok_or_else(invalid_upgrade)?;
     let mut lines = text.split("\r\n");
-    if lines.next() != Some("GET /v1/fgp HTTP/1.1") {
+    let (line, path) = match carrier {
+        Carrier::Fgp => ("GET /v1/fgp HTTP/1.1", PATH),
+        Carrier::Bolt => ("GET / HTTP/1.1", "/"),
+    };
+    if lines.next() != Some(line) {
         return Err(invalid_upgrade());
     }
     let mut names = BTreeSet::new();
@@ -173,8 +183,22 @@ fn response(head: &[u8], config: &WebSocketConfig) -> io::Result<Vec<u8>> {
         return Err(invalid_upgrade());
     }
     let request = HttpRequest::parse(head).map_err(|_| invalid_upgrade())?;
-    if request.path != PATH || !config.admits(&request) {
+    if request.path != path || !config.admits(&request) {
         return Err(invalid_upgrade());
+    }
+    if matches!(carrier, Carrier::Bolt) {
+        // Desktop uses the root resource without a subprotocol. Unlike native
+        // FGP clients, browser Bolt connections must present an allowed Origin.
+        if request.header("origin").is_none() || names.contains("sec-websocket-protocol") {
+            return Err(invalid_upgrade());
+        }
+        let accepted = ServerHandshake::new()
+            .accept(&request)
+            .map_err(|_| invalid_upgrade())?;
+        if accepted.protocol.is_some() || !accepted.extensions.is_empty() {
+            return Err(invalid_upgrade());
+        }
+        return Ok(accepted.response_bytes());
     }
     let protocols = request
         .header("sec-websocket-protocol")
@@ -195,13 +219,14 @@ fn response(head: &[u8], config: &WebSocketConfig) -> io::Result<Vec<u8>> {
     Ok(accepted.response_bytes())
 }
 
-async fn upgrade(
+pub(crate) async fn upgrade(
     cx: &Cx,
     mut stream: Box<dyn DuplexIo>,
     config: &WebSocketConfig,
     max_message_bytes: usize,
+    carrier: Carrier,
+    mut input: Vec<u8>,
 ) -> io::Result<WebSocketIo<Box<dyn DuplexIo>>> {
-    let mut input = Vec::new();
     let mut buffer = [0_u8; 1024];
     let header_end = loop {
         if let Some(end) = input.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
@@ -223,7 +248,7 @@ async fn upgrade(
         }
         input.extend_from_slice(&buffer[..count]);
     };
-    let accepted = match response(&input[..header_end], config) {
+    let accepted = match handshake(&input[..header_end], config, carrier) {
         Ok(accepted) => accepted,
         Err(error) => {
             // Uniform public mechanics, with no database or policy details.
@@ -254,8 +279,15 @@ pub(crate) async fn run(
             cx,
             &server.shutdown,
             Box::pin(async {
-                if let Ok(stream) =
-                    upgrade(cx, stream, config, server.limits.max_frame_len as usize).await
+                if let Ok(stream) = upgrade(
+                    cx,
+                    stream,
+                    config,
+                    server.limits.max_frame_len as usize,
+                    Carrier::Fgp,
+                    Vec::new(),
+                )
+                .await
                 {
                     connection::run_inner(cx, server, Box::new(stream), &establishment).await;
                 }
@@ -267,6 +299,10 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn response(head: &[u8], config: &WebSocketConfig) -> io::Result<Vec<u8>> {
+        handshake(head, config, Carrier::Fgp)
+    }
 
     fn request(extra: &str) -> String {
         format!(
@@ -284,6 +320,33 @@ mod tests {
             vec!["https://console.example".into()],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn desktop_upgrade_is_scoped_to_the_bolt_endpoint_and_explicit_origin() {
+        let origin = "Origin: https://console.example\r\n";
+        let desktop = request(origin)
+            .replace("/v1/fgp", "/")
+            .replace("Sec-WebSocket-Protocol: fgp.v1\r\n", "");
+        let accept = |s: &str| handshake(s.as_bytes(), &config(), Carrier::Bolt);
+        let reply = String::from_utf8(accept(&desktop).unwrap()).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 101 "));
+        assert!(!reply.contains("Sec-WebSocket-Protocol"));
+        assert!(response(desktop.as_bytes(), &config()).is_err());
+        assert!(accept(&request(origin)).is_err());
+        for bad in [
+            desktop.replace(origin, ""),
+            desktop.replace(origin, "Origin: null\r\n"),
+            desktop.replace("console.example", "other.example"),
+            desktop.replace("localhost", "other.example"),
+            desktop.replace("GET / ", "GET /v1/fgp "),
+            desktop.replace(
+                origin,
+                &format!("{origin}Sec-WebSocket-Protocol: fgp.v1\r\n"),
+            ),
+        ] {
+            assert!(accept(&bad).is_err());
+        }
     }
 
     #[test]

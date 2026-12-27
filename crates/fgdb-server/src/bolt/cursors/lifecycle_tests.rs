@@ -3,7 +3,9 @@
 //! RUN, concurrent autocommit, failure and recovery use the actual engine.
 
 use super::*;
-use crate::bolt::{Closed, CommitSeq, Dechunker, Request, Server, bookmark, get};
+use crate::bolt::{
+    Authentication, Closed, CommitSeq, Dechunker, Request, Server, Version, bookmark, get,
+};
 use crate::recovery::tests::{WireIo, fail_after_marker, served, settled};
 use asupersync::lab::run_async_under_lab;
 use fgdb_warden::{CapabilityToken, Grant, QueryLimits, Rights, Scope};
@@ -13,6 +15,7 @@ use std::task::{Context, Waker};
 fn connection(server: &Server, token: CapabilityToken) -> Connection<'_> {
     Connection {
         server,
+        browser: false,
         version: Version::V5_0,
         manifest: false,
         authentication: Authentication::Authorized(token),

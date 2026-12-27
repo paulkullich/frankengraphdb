@@ -590,6 +590,7 @@ pub struct Server {
     pub(crate) limits: ServerLimits,
     pub(crate) shutdown: Shutdown,
     tls: Option<TlsConfig>,
+    bolt_websocket: Option<WebSocketConfig>,
 }
 
 impl core::fmt::Debug for Server {
@@ -614,6 +615,7 @@ impl Server {
             limits,
             shutdown: Shutdown::new(),
             tls: None,
+            bolt_websocket: None,
         })
     }
 
@@ -623,6 +625,12 @@ impl Server {
     /// ordinary encrypted magic/version negotiation without mandatory ALPN.
     pub fn enable_tls(&mut self, config: TlsConfig) {
         self.tls = Some(config);
+    }
+
+    /// Also accept browser Bolt on the native Bolt listener. A matching
+    /// Origin header is required in addition to the usual Bolt credentials.
+    pub fn enable_bolt_websocket(&mut self, config: WebSocketConfig) {
+        self.bolt_websocket = Some(config);
     }
 
     /// Open the database at `path` and serve it under `config`.
